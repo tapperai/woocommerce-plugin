@@ -11,6 +11,8 @@
 # actions:read, pull-requests:read). The PR comment is posted by the separate `bisect-report` job (no checkout,
 # pull-requests:write) from the uploaded bisect-result.json. The script copies itself to $RUNNER_TEMP first, because
 # git bisect checks out trees that may not contain (this version of) it.
+# The token is for this script's own `gh` calls only: every run of the tested command (BISECT_CMD, in the step script
+# below) goes through `env -u GH_TOKEN`, so the code under test, at any commit, never has it in its environment.
 # Env: GH_TOKEN (read-only), GITHUB_REPOSITORY, BRANCH, BAD (sha), BISECT_CMD (the command that
 # exits non-zero on the failure; keep it to the failing suite or files so each step is short), optional GOOD (a 40-hex
 # sha: tests.yml passes the dispatch's `base` for a `batch-affected` run, the passed sha the batch was measured from;
@@ -52,13 +54,13 @@ cat > "$STEP" <<'EOS'
 if [ "${BISECT_DEADLINE:-0}" -gt 0 ]; then
   left=$(( BISECT_DEADLINE - $(date +%s) ))
   if [ "$left" -le 0 ]; then echo "== bisect: the time budget is spent; no further step"; : > "$BISECT_SPENT"; exit 255; fi
-  timeout --kill-after=20 "$left" bash -c "$BISECT_STEP_CMD"; rc=$?
+  timeout --kill-after=20 "$left" env -u GH_TOKEN bash -c "$BISECT_STEP_CMD"; rc=$?
   if [ "$(date +%s)" -ge "$BISECT_DEADLINE" ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }; then
     echo "== bisect: the time budget ran out during this step"; : > "$BISECT_SPENT"; exit 255
   fi
   exit "$rc"
 fi
-exec bash -c "$BISECT_STEP_CMD"
+exec env -u GH_TOKEN bash -c "$BISECT_STEP_CMD"
 EOS
 export BISECT_DEADLINE="$DEADLINE" BISECT_STEP_CMD="$CMD" BISECT_SPENT="$SPENT"
 step() { bash "$STEP" 2>&1 | tee -a "$LOG"; return "${PIPESTATUS[0]}"; }
