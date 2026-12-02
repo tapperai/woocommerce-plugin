@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 # BATCH BISECT. A red test batch names the guilty merge.
 #
-# Runs in tests.yml's `bisect` job when a batch or nightly run failed. Walks the FIRST-PARENT line (one entry per
+# Runs in tests.yml's `bisect-prepare` and `bisect` jobs when a batch or nightly run failed. Walks the FIRST-PARENT line (one entry per
 # merge) between the newest commit the batch tested green on this branch (GOOD) and the red commit (BAD), running
-# BISECT_CMD at each step (`git bisect run`: exit 0 good, 125 skip, anything else bad). The culprit, its PR and its
-# author go to the run summary, an `::error title=Batch culprit::` annotation, the artifact file
-# bisect-result.json, and a comment on the culprit PR. Nothing is reverted or blocked here; the maintainers follow up.
+# BISECT_CMD at each step (`git bisect run`: exit 0 good, 125 skip, anything else bad). The culprit and its
+# author go to the run summary, an `::error title=Batch culprit::` annotation, and the artifact file
+# bisect-result.json; the `bisect-report` job names its PR in a comment on that PR. Nothing is reverted or blocked here; the maintainers follow up.
 #
-# SECURITY: this job runs merged code (BISECT_CMD at older commits), so it holds a READ-ONLY token (contents:read,
-# actions:read, pull-requests:read). The PR comment is posted by the separate `bisect-report` job (no checkout,
-# pull-requests:write) from the uploaded bisect-result.json. The script copies itself to $RUNNER_TEMP first, because
-# git bisect checks out trees that may not contain (this version of) it.
-# The token is for this script's own `gh` calls only: every run of the tested command (BISECT_CMD, in the step script
-# below) goes through `env -u GH_TOKEN`, so the code under test, at any commit, never has it in its environment.
-# Env: GH_TOKEN (read-only), GITHUB_REPOSITORY, BRANCH, BAD (sha), BISECT_CMD (the command that
-# exits non-zero on the failure; keep it to the failing suite or files so each step is short), optional GOOD (a 40-hex
+# SECURITY: the tested command is merged code, so it runs where there is no token at all. The script has two PHASES, one
+# job each in tests.yml:
+#   BISECT_PHASE=prepare (job `bisect-prepare`, checkout of the branch head only, never runs BISECT_CMD): every `gh` call
+#     that needs the read-only token (the green-run lookup for GOOD, the PR of each merge in the range for the "chose not
+#     to test" list) and nothing else. It hands GOOD, the skipped PRs and the local-run PRs on as job outputs.
+#   BISECT_PHASE=run (job `bisect`: contents:read only, no GH_TOKEN, no `gh` call): git bisect and BISECT_CMD at each
+#     step. The phase REFUSES to start when GH_TOKEN or GITHUB_TOKEN is in its environment, so no process in its tree
+#     (the script, `git bisect run`, the step script, a parent's /proc/<pid>/environ) can hold one for the tested code to read.
+#     The culprit's PR is not looked up here: the `bisect-report` job (no checkout, pull-requests:write) reads it from the
+#     API and comments, and takes nothing but the two shas from the uploaded bisect-result.json, which merged code can rewrite.
+# The script copies itself to $RUNNER_TEMP first, because git bisect checks out trees that may not contain (this version of) it.
+# Env: BISECT_PHASE (prepare | run), GITHUB_REPOSITORY, BRANCH, BAD (sha), GH_TOKEN (read-only; prepare only), prepare outputs
+# for run: GOOD, BISECT_SKIPPED, BISECT_LOCALRUN; run only: BISECT_CMD (the command that
+# exits non-zero on the failure; keep it to the failing suite or files so each step is short); optional GOOD for prepare (a 40-hex
 # sha: tests.yml passes the dispatch's `base` for a `batch-affected` run, the passed sha the batch was measured from;
 # anything else is ignored), TESTS_WORKFLOW (default tests.yml),
 # BISECT_MAX_MERGES (the longest range bisected, default 32 = 5 steps; an older GOOD, or none, is set to it),
@@ -26,11 +32,21 @@
 # `git bisect run` (exit 255) and reports how far it narrowed the range. The output is shown live (tee), not hidden.
 # Needs a checkout with full history (fetch-depth 0).
 set -uo pipefail
+PHASE="${BISECT_PHASE:-}"
+case "$PHASE" in
+  prepare) ;;
+  run) # the phase that runs the tested command: no token may be here, and none is used
+    if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+      echo "::error title=Bisect refused::BISECT_PHASE=run must not run with GH_TOKEN or GITHUB_TOKEN set (the tested command would inherit it through the process tree)"; exit 2
+    fi
+    : "${BISECT_CMD:?}" ;;
+  *) echo "::error title=Bisect refused::BISECT_PHASE must be prepare or run, not '${PHASE}'"; exit 2 ;;
+esac
 if [ -z "${BATCH_BISECT_COPY:-}" ]; then
   self="${RUNNER_TEMP:-/tmp}/batch-bisect.sh"; cp "$0" "$self"; BATCH_BISECT_COPY=1 exec bash "$self" "$@"
 fi
 
-REPO="${GITHUB_REPOSITORY:?}"; BRANCH="${BRANCH:?}"; BAD="${BAD:?}"; CMD="${BISECT_CMD:?}"
+REPO="${GITHUB_REPOSITORY:?}"; BRANCH="${BRANCH:?}"; BAD="${BAD:?}"; CMD="${BISECT_CMD:-}"
 WF="${TESTS_WORKFLOW:-tests.yml}"; MAXR="${BISECT_MAX_MERGES:-32}"
 LOG="${BISECT_LOG:-${RUNNER_TEMP:-/tmp}/batch-bisect.log}"; : > "$LOG"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"; OUT="${BISECT_OUT:-bisect-result.json}"
@@ -38,10 +54,10 @@ BUDGET="${BISECT_BUDGET_MINUTES:-0}"; DEADLINE=0
 [ "$BUDGET" -gt 0 ] 2>/dev/null && DEADLINE=$(( $(date +%s) + BUDGET * 60 ))
 SPENT="${RUNNER_TEMP:-/tmp}/batch-bisect.spent"; rm -f "$SPENT"
 say() { printf '%s\n' "$*" | tee -a "$SUMMARY"; }
-write_result() { # <status> <culprit> <pr> <author> <untested-csv> <note>: the file only
-  jq -n --arg status "$1" --arg culprit "$2" --arg pr "$3" --arg author "$4" --arg skipped "$5" --arg note "$6" \
+write_result() { # <status> <culprit> <author> <untested-csv> <note>: the file only (the PR is the report job's to find)
+  jq -n --arg status "$1" --arg culprit "$2" --arg author "$3" --arg skipped "$4" --arg note "$5" \
     --arg good "${GOOD:-}" --arg bad "$BAD" --arg branch "$BRANCH" --arg repo "$REPO" \
-    '{repo:$repo, branch:$branch, status:$status, culprit_sha:$culprit, pr:($pr|tonumber? // null), author:$author,
+    '{repo:$repo, branch:$branch, status:$status, culprit_sha:$culprit, author:$author,
       good:$good, bad:$bad, skip_tests_prs:($skipped|split(",")|map(select(length>0))), note:$note}' > "$OUT"
 }
 result() { write_result "$@"; cat "$OUT" >> "$SUMMARY"; }
@@ -54,13 +70,13 @@ cat > "$STEP" <<'EOS'
 if [ "${BISECT_DEADLINE:-0}" -gt 0 ]; then
   left=$(( BISECT_DEADLINE - $(date +%s) ))
   if [ "$left" -le 0 ]; then echo "== bisect: the time budget is spent; no further step"; : > "$BISECT_SPENT"; exit 255; fi
-  timeout --kill-after=20 "$left" env -u GH_TOKEN bash -c "$BISECT_STEP_CMD"; rc=$?
+  timeout --kill-after=20 "$left" bash -c "$BISECT_STEP_CMD"; rc=$?
   if [ "$(date +%s)" -ge "$BISECT_DEADLINE" ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }; then
     echo "== bisect: the time budget ran out during this step"; : > "$BISECT_SPENT"; exit 255
   fi
   exit "$rc"
 fi
-exec env -u GH_TOKEN bash -c "$BISECT_STEP_CMD"
+exec bash -c "$BISECT_STEP_CMD"
 EOS
 export BISECT_DEADLINE="$DEADLINE" BISECT_STEP_CMD="$CMD" BISECT_SPENT="$SPENT"
 step() { bash "$STEP" 2>&1 | tee -a "$LOG"; return "${PIPESTATUS[0]}"; }
@@ -69,7 +85,8 @@ spent_note() { echo "the time budget (${BUDGET} min) ran out $1; the bisect did 
 git fetch --quiet origin "$BRANCH" 2>/dev/null || true
 # GOOD comes from the environment only as a full sha (it is a workflow input: never a ref name or an option).
 [[ "${GOOD:-}" =~ ^[0-9a-f]{40}$ ]] || GOOD=""
-if [ -z "$GOOD" ]; then
+if [ -z "$GOOD" ] && [ "$PHASE" = prepare ]; then
+  # (The run phase gets GOOD from prepare, which has resolved and capped it, and holds no token to ask with.)
   # No `base` given (a `batch` or `nightly` run): the newest green run of the batch family. GOOD_FULL_ONLY=1 (a red
   # NIGHTLY): only a green FULL run proves the whole tree good, so only a run named `(batch)` (the FULL batch with nothing
   # to measure from) or `(nightly)` counts (an allowlist: a `(requested)` run may be mode NONE, an `(on-demand)` or
@@ -96,40 +113,52 @@ if [ "$(git rev-list --first-parent --count "$GOOD..$BAD")" -gt "$MAXR" ]; then
   say "The last green end is more than $MAXR merges back; bisecting the last $MAXR merges (from ${GOOD:0:12})."
 fi
 range="$(git rev-list --first-parent "$GOOD..$BAD")"
-say "Bisecting $(wc -l <<<"$range" | tr -d ' ') merge(s) on $BRANCH: good ${GOOD:0:12}, bad ${BAD:0:12}$([ "$DEADLINE" -gt 0 ] && echo ", within a ${BUDGET}-minute budget")."
-# On disk from the start: a job stopped from outside (timeout, cancel) still uploads a result that says so.
-UNFINISHED="the bisect did not finish (the job was stopped before it wrote an end); range ${GOOD:0:12}..${BAD:0:12}"
-write_result INCONCLUSIVE "" "" "" "" "$UNFINISHED"
 
 # Merges in the range whose author chose NOT to test them on their own (`Tests: skip`, label ci:skip-tests, or
-# `Tests: local`): the batch is their only run on GitHub. A failed `gh api --jq` prints its error body on STDOUT, so the
+# `Tests: local`): the batch is their only run on GitHub. PREPARE only (it needs the token); the run phase gets the
+# two lists as BISECT_SKIPPED and BISECT_LOCALRUN. A failed `gh api --jq` prints its error body on STDOUT, so the
 # answer is accepted only as a line that starts with a numeric PR number; anything else counts as "no PR found".
-skipped=""; localrun=""
-for c in $range; do
-  out="$(gh api "repos/$REPO/commits/$c/pulls" --jq ".[] | select(.merge_commit_sha==\"$c\") | [(.number|tostring), ([.labels[].name]|join(\",\")), ((.body // \"\") | split(\"\\n\") | map(select(test(\"^Tests: *\"; \"i\"))) | (.[0] // \"\"))] | @tsv" 2>/dev/null)" || out=""
-  line="$(grep -E $'^[0-9]+\t' <<<"$out" | head -1 || true)"
-  [ -n "$line" ] || continue
-  p="${line%%$'\t'*}"; rest="${line#*$'\t'}"; labels="${rest%%$'\t'*}"; body_tr="${rest#*$'\t'}"
-  tr_commit="$(git log -1 --format=%B "$c" 2>/dev/null | grep -iE '^Tests: *' | tail -1 || true)"
-  if grep -qE '(^|,)ci:skip-tests(,|$)' <<<"$labels" || grep -qiE '^Tests: *skip' <<<"$tr_commit"$'\n'"$body_tr"; then
-    skipped="${skipped:+$skipped,}$p"
-  elif grep -qiE '^Tests: *local' <<<"$tr_commit"$'\n'"$body_tr"; then
-    skipped="${skipped:+$skipped,}$p"; localrun="${localrun:+$localrun,}$p"
-  fi
-done
+if [ "$PHASE" = prepare ]; then
+  skipped=""; localrun=""
+  for c in $range; do
+    out="$(gh api "repos/$REPO/commits/$c/pulls" --jq ".[] | select(.merge_commit_sha==\"$c\") | [(.number|tostring), ([.labels[].name]|join(\",\")), ((.body // \"\") | split(\"\\n\") | map(select(test(\"^Tests: *\"; \"i\"))) | (.[0] // \"\"))] | @tsv" 2>/dev/null)" || out=""
+    line="$(grep -E $'^[0-9]+\t' <<<"$out" | head -1 || true)"
+    [ -n "$line" ] || continue
+    p="${line%%$'\t'*}"; rest="${line#*$'\t'}"; labels="${rest%%$'\t'*}"; body_tr="${rest#*$'\t'}"
+    tr_commit="$(git log -1 --format=%B "$c" 2>/dev/null | grep -iE '^Tests: *' | tail -1 || true)"
+    if grep -qE '(^|,)ci:skip-tests(,|$)' <<<"$labels" || grep -qiE '^Tests: *skip' <<<"$tr_commit"$'\n'"$body_tr"; then
+      skipped="${skipped:+$skipped,}$p"
+    elif grep -qiE '^Tests: *local' <<<"$tr_commit"$'\n'"$body_tr"; then
+      skipped="${skipped:+$skipped,}$p"; localrun="${localrun:+$localrun,}$p"
+    fi
+  done
+  # Job outputs: a sha and two lists of digits, nothing a PR author can shape into another output line.
+  printf 'good=%s\nskipped=%s\nlocalrun=%s\n' "$GOOD" "$skipped" "$localrun" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+  say "Plan: $(wc -l <<<"$range" | tr -d ' ') merge(s) on $BRANCH, good ${GOOD:0:12}, bad ${BAD:0:12}; PRs that chose not to test on their own: ${skipped:-none}."
+  exit 0
+fi
+
+# RUN phase from here: no token, no `gh`. The lists come from prepare's job outputs; only digits and commas are accepted.
+skipped="${BISECT_SKIPPED:-}"; localrun="${BISECT_LOCALRUN:-}"
+[[ "$skipped" =~ ^[0-9]+(,[0-9]+)*$ ]] || skipped=""
+[[ "$localrun" =~ ^[0-9]+(,[0-9]+)*$ ]] || localrun=""
+say "Bisecting $(wc -l <<<"$range" | tr -d ' ') merge(s) on $BRANCH: good ${GOOD:0:12}, bad ${BAD:0:12}$([ "$DEADLINE" -gt 0 ] && echo ", within a ${BUDGET}-minute budget")."
+# A result is on disk from the start: a job stopped from outside (timeout, cancel) still uploads one that says so.
+UNFINISHED="the bisect did not finish (the job was stopped before it wrote an end); range ${GOOD:0:12}..${BAD:0:12}"
 [ -n "$skipped" ] && say "Merges in this batch that chose not to test on their own (Tests: skip / Tests: local / ci:skip-tests): #${skipped//,/, #}. The batch is their only GitHub run."
 [ -n "$localrun" ] && say "Of those, tested locally by their author: #${localrun//,/, #}."
 
+write_result INCONCLUSIVE "" "" "$skipped" "$UNFINISHED"
+
 # Is the failure real at BAD? A pass here is a flake (or a runner fault): say so and stop.
-write_result INCONCLUSIVE "" "" "" "$skipped" "$UNFINISHED"
 git checkout --quiet --detach "$BAD"
 step; rc=$?
 if [ "$rc" -eq 255 ] && [ -f "$SPENT" ]; then
-  say "BISECT: $(spent_note "at the red commit ${BAD:0:12}")."; result INCONCLUSIVE "" "" "" "$skipped" "$(spent_note "at the red commit")"; exit 0
+  say "BISECT: $(spent_note "at the red commit ${BAD:0:12}")."; result INCONCLUSIVE "" "" "$skipped" "$(spent_note "at the red commit")"; exit 0
 fi
 if [ "$rc" -eq 0 ]; then
   say "BISECT: the failure does not reproduce at ${BAD:0:12} (FLAKE or runner fault)."
-  result FLAKE "" "" "" "$skipped" "BISECT_CMD passed at the red commit"
+  result FLAKE "" "" "$skipped" "BISECT_CMD passed at the red commit"
   exit 0
 fi
 
@@ -139,11 +168,11 @@ git checkout --quiet --detach "$GOOD"
 step; rc=$?
 if [ "$rc" -eq 255 ] && [ -f "$SPENT" ]; then
   git checkout --quiet --detach "$BAD"
-  say "BISECT: $(spent_note "at the good end ${GOOD:0:12}")."; result INCONCLUSIVE "" "" "" "$skipped" "$(spent_note "at the good end")"; exit 0
+  say "BISECT: $(spent_note "at the good end ${GOOD:0:12}")."; result INCONCLUSIVE "" "" "$skipped" "$(spent_note "at the good end")"; exit 0
 fi
 if [ "$rc" -ne 0 ]; then
   say "BISECT: the failure is already present at the good end ${GOOD:0:12} (PRE_EXISTING): it predates this batch."
-  result PRE_EXISTING "" "" "" "$skipped" "BISECT_CMD fails at the good end too"
+  result PRE_EXISTING "" "" "$skipped" "BISECT_CMD fails at the good end too"
   git checkout --quiet --detach "$BAD"
   exit 0
 fi
@@ -166,21 +195,20 @@ if [ -z "$culprit" ] && [ -f "$SPENT" ]; then
   git bisect reset >/dev/null 2>&1 || true
   note="$(spent_note "after $steps bisect step(s)"): the culprit is one of $left merge(s) ending at ${nb:0:12}"
   say "BISECT: $note."
-  result INCONCLUSIVE "" "" "" "$skipped" "$note"
+  result INCONCLUSIVE "" "" "$skipped" "$note"
   exit 0
 fi
 git bisect reset >/dev/null 2>&1 || true
 if [ -z "$culprit" ]; then
   say "BISECT: no single culprit (see the log above; the good end may already fail)."
-  result INCONCLUSIVE "" "" "" "$skipped" "git bisect named no first bad commit"
+  result INCONCLUSIVE "" "" "$skipped" "git bisect named no first bad commit"
   exit 0
 fi
 
-pr="$(gh api "repos/$REPO/commits/$culprit/pulls" --jq ".[] | select(.merge_commit_sha==\"$culprit\") | .number" 2>/dev/null | head -1 || true)"
 # Author: the PR head's author (a merge commit's second parent), else the commit's own author.
 if git rev-parse -q --verify "$culprit^2" >/dev/null; then who="$(git log -1 --format='%an <%ae>' "$culprit^2")"; else who="$(git log -1 --format='%an <%ae>' "$culprit")"; fi
 title="$(git log -1 --format=%s "$culprit")"
-say "BATCH CULPRIT: $culprit ${pr:+PR #$pr} by $who: $title"
-echo "::error title=Batch culprit::$culprit ${pr:+PR #$pr} by $who"
-result CULPRIT "$culprit" "${pr:-}" "$who" "$skipped" "$title"
+say "BATCH CULPRIT: $culprit by $who: $title"
+echo "::error title=Batch culprit::$culprit by $who"
+result CULPRIT "$culprit" "$who" "$skipped" "$title"
 exit 0
