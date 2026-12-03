@@ -53,6 +53,14 @@ jobs:
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.3'
+      - name: Remove the job token setup-php writes for composer
+        # setup-php (github-token defaults to github.token) writes it to ~/.composer/auth.json as `github-oauth`, a file the
+        # tested code can read. Nothing here uses composer with that token: delete the file, and fail if one is left.
+        run: |
+          rm -f "$HOME/.composer/auth.json" "$HOME/.config/composer/auth.json"
+          if grep -rqs 'github-oauth' "$HOME/.composer" "$HOME/.config/composer"; then
+            echo "::error::a composer GitHub token is still on disk"; exit 1
+          fi
       - name: Run the tests
         run: bash -c "$TEST_CMD"
 
@@ -68,16 +76,52 @@ jobs:
           echo '${{ toJSON(needs) }}' | jq -e 'to_entries | all(.value.result == "success" or .value.result == "skipped")'
 
   # A red batch or nightly run names the guilty merge (.github/scripts/ci/batch-bisect.sh), re-running the tests at each step.
-  bisect:
-    name: Bisect the batch
+  # Three jobs, so that the one that runs merged code holds no token and the one that holds a write token runs none:
+  #   bisect-range   read-only token; never runs the tested command; finds the range (GOOD..BAD) and the merges that skipped tests.
+  #   bisect         runs the tested command at older commits; NO token (below).
+  #   bisect-report  pull-requests: write; no checkout; checks the result file against the range, then comments.
+  # BAD is github.sha, the commit the test job tested (a dispatch never tests an input-named commit), never inputs.sha.
+  bisect-range:
+    name: Bisect range
     needs: [test]
     if: ${{ failure() && github.event_name == 'workflow_dispatch' && (inputs.reason == 'batch' || inputs.reason == 'batch-affected' || inputs.reason == 'nightly') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
       actions: read
+    outputs:
+      good: ${{ steps.range.outputs.good }}
+      skipped: ${{ steps.range.outputs.skipped }}
+      localrun: ${{ steps.range.outputs.localrun }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Range
+        id: range
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BISECT_PHASE: range
+          BRANCH: ${{ github.ref_name }}
+          BAD: ${{ github.sha }}
+          GOOD: ${{ inputs.reason == 'batch-affected' && inputs.base || '' }}
+          GOOD_FULL_ONLY: ${{ inputs.reason == 'nightly' && '1' || '' }}
+          BISECT_MAX_MERGES: "32"
+        run: bash .github/scripts/ci/batch-bisect.sh
+
+  bisect:
+    name: Bisect the batch
+    needs: [bisect-range]
+    if: ${{ !cancelled() && needs.bisect-range.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # contents: read is for the checkout alone (a private repo cannot be cloned without it). The token is not kept (persist-credentials: false) and
+    # no step below is given it: the tested command runs merged code and must find no token anywhere it can read.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -86,13 +130,21 @@ jobs:
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.3'
+      - name: Remove the job token setup-php writes for composer
+        # setup-php (github-token defaults to github.token) writes it to ~/.composer/auth.json as `github-oauth`, a file the
+        # tested code can read. Nothing here uses composer with that token: delete the file, and fail if one is left.
+        run: |
+          rm -f "$HOME/.composer/auth.json" "$HOME/.config/composer/auth.json"
+          if grep -rqs 'github-oauth' "$HOME/.composer" "$HOME/.config/composer"; then
+            echo "::error::a composer GitHub token is still on disk"; exit 1
+          fi
       - name: Bisect
         env:
-          GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.ref_name }}
-          BAD: ${{ inputs.sha || github.sha }}
-          GOOD: ${{ inputs.reason == 'batch-affected' && inputs.base || '' }}
-          GOOD_FULL_ONLY: ${{ inputs.reason == 'nightly' && '1' || '' }}
+          BAD: ${{ github.sha }}
+          GOOD: ${{ needs.bisect-range.outputs.good }}
+          SKIPPED_PRS: ${{ needs.bisect-range.outputs.skipped }}
+          LOCAL_PRS: ${{ needs.bisect-range.outputs.localrun }}
           BISECT_MAX_MERGES: "32"
           BISECT_BUDGET_MINUTES: "25"
           BISECT_CMD: ${{ env.TEST_CMD }}
@@ -104,29 +156,43 @@ jobs:
           path: bisect-result.json
           if-no-files-found: ignore
 
-  # Posts the culprit comment from the bisect job's artifact. No checkout, so it never runs merged code.
+  # Posts the culprit comment from the bisect job's artifact. No checkout, so it never runs merged code. The artifact was
+  # written by a job that ran merged code, so it is checked against what this run knows for itself: the commit it tested
+  # (github.sha) and the range the bisect-range job found. The PR is looked up here, not read from the file.
   bisect-report:
     name: bisect report
-    needs: [bisect]
+    needs: [bisect-range, bisect]
     if: ${{ !cancelled() && needs.bisect.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    permissions: { pull-requests: write, actions: read }
+    permissions: { contents: read, pull-requests: write, actions: read }
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: bisect-result }
-      - env: { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", BRANCH: "${{ github.ref_name }}", RUN: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRUSTED_BAD: ${{ github.sha }}
+          TRUSTED_GOOD: ${{ needs.bisect-range.outputs.good }}
         run: |
           # bisect-result.json comes from the bisect job, which ran merged code that can rewrite the file: trust nothing in
-          # it. Check its shape and types, then the values that reach `gh`; the branch is this run's own ref, not the file's.
+          # it. Check its shape, then check the culprit against the range this run knows (TRUSTED_GOOD..TRUSTED_BAD), then find
+          # the pull request from the API. The file's own pr, good and branch are never used.
           f=bisect-result.json
           reject() { echo "::error title=bisect-result.json rejected::$1"; exit 1; }
-          jq -e 'type == "object" and (.status | type == "string") and (.pr == null or (.pr | type == "number")) and (.bad | type == "string") and (.culprit_sha | type == "string")' "$f" >/dev/null 2>&1 \
-            || reject "the file is missing, is not JSON, or lacks a string status, bad and culprit_sha and a pr that is a number or null"
+          jq -e 'type == "object" and (.status | type == "string") and (.bad | type == "string") and (.culprit_sha | type == "string")' "$f" >/dev/null 2>&1 \
+            || reject "the file is missing, is not JSON, or lacks a string status, bad and culprit_sha"
           [ "$(jq -r .status "$f")" = CULPRIT ] || exit 0
-          pr=$(jq -r '.pr // empty' "$f"); [ -n "$pr" ] || exit 0
           bad=$(jq -r .bad "$f"); culprit=$(jq -r .culprit_sha "$f")
-          [[ "$pr" =~ ^[1-9][0-9]*$ ]] || reject "pr is not a plain pull request number"
-          [[ "$bad" =~ ^[0-9a-f]{40}$ ]] || reject "bad is not a 40-character sha"
+          [[ "$TRUSTED_BAD" =~ ^[0-9a-f]{40}$ && "$TRUSTED_GOOD" =~ ^[0-9a-f]{40}$ ]] || reject "this run has no good..bad range of its own to check against"
+          [ "$bad" = "$TRUSTED_BAD" ] || reject "bad is not the commit this run tested"
           [[ "$culprit" =~ ^[0-9a-f]{40}$ ]] || reject "culprit_sha is not a 40-character sha"
+          range=$(gh api --paginate "repos/$REPO/compare/$TRUSTED_GOOD...$TRUSTED_BAD?per_page=100" --jq '.commits[].sha') \
+            || reject "could not read the good..bad range from GitHub"
+          grep -qxF "$culprit" <<<"$range" || reject "culprit_sha is not a commit between good and bad"
+          prs=$(gh api "repos/$REPO/commits/$culprit/pulls" --jq ".[] | select(.merge_commit_sha==\"$culprit\") | .number" 2>/dev/null || true)
+          pr="${prs%%$'\n'*}"
+          [[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo "::notice::no pull request was merged as $culprit; nothing to comment on"; exit 0; }
           gh pr comment "$pr" -R "$REPO" --body "The test batch at \`${bad:0:12}\` on \`$BRANCH\` failed; the bisect names this PR's merge \`${culprit:0:12}\` as the first bad commit ($RUN). Nothing was reverted automatically; the maintainers will follow up."
