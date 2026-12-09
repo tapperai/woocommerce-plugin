@@ -3,6 +3,7 @@
 "Tapper for WooCommerce": the WordPress plugin that puts Tapper's tracker on a WooCommerce storefront and saves the shopper's visitor (`tcid`) and ad click on each order at checkout. It is the WooCommerce counterpart of tracker-shopify-extension. The back-end connector that reads what it saves: back-end `src/services/woocommerceOrderMapper.ts` (`readWooCommerceClickIds`), spec back-end `docs/woocommerce/SPEC.md`.
 
 ## Map
+- GitHub runs no test by schedule or dispatch since 6 Dec 2026 (cost order); the nightly FULL run is a Loop box job, loop `server/src/ci-box-nightly.ts`.
 - `tapper-for-woocommerce.php`: header, constants, HPOS and blocks compatibility, boot.
 - `includes/class-tapper-identity.php`: PURE reader of the tracker's `tsid` cookie (no WordPress calls, unit tested).
 - `includes/class-tapper-order-meta.php`: the two checkout hooks, the consent gate, the meta writes.
