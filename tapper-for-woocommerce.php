@@ -3,7 +3,7 @@
  * Plugin Name:       Tapper for WooCommerce
  * Plugin URI:        https://tapper.ai
  * Description:       Connects your WooCommerce orders to Tapper: loads Tapper's tracker and saves the visitor and the ad click on every order, so each sale can be matched to the campaign that earned it.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Requires Plugins:  woocommerce
@@ -19,7 +19,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'TAPPER_WC_VERSION', '1.0.0' );
+define( 'TAPPER_WC_VERSION', '1.0.1' );
 define( 'TAPPER_WC_FILE', __FILE__ );
 define( 'TAPPER_WC_DIR', plugin_dir_path( __FILE__ ) );
 

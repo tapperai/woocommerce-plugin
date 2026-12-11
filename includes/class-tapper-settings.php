@@ -18,6 +18,14 @@ final class Tapper_Settings {
 	public static function register(): void {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_init', array( __CLASS__, 'settings' ) );
+		// options.php checks manage_options for a settings group unless this filter names another capability.
+		// The page opens for manage_woocommerce, so the save must take the same capability (a Shop Manager saves too).
+		add_filter( 'option_page_capability_tapper_wc', array( __CLASS__, 'save_capability' ) );
+	}
+
+	/** The capability that saves the settings group: the same one that opens the page. */
+	public static function save_capability(): string {
+		return 'manage_woocommerce';
 	}
 
 	public static function public_key(): string {

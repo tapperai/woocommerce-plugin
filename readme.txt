@@ -4,7 +4,7 @@ Tags: woocommerce, advertising, attribution, conversions, tracking
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 1.0.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -41,6 +41,9 @@ Yes. Settings > Tapper > Save the visitor on orders > No. The tracker still load
 `tapper_wc_may_capture` (filter, bool) decides whether an order's visitor is saved. `tapper_wc_load_tracker` (filter, bool) decides whether the tracker is loaded.
 
 == Changelog ==
+
+= 1.0.1 =
+* A Shop Manager can now save the Tapper settings page, as well as open it.
 
 = 1.0.0 =
 * First release: tracker loader, visitor and ad click saved on classic and block checkout orders, consent respected.
